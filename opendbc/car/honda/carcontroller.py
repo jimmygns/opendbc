@@ -10,6 +10,7 @@ from opendbc.car.common.conversions import Conversions as CV
 from opendbc.can import CANPacker
 from opendbc.car import ACCELERATION_DUE_TO_GRAVITY, Bus, DT_CTRL, rate_limit, make_tester_present_msg, structs
 from opendbc.car.honda import hondacan
+from opendbc.car.honda.modified_eps import ModifiedEpsSteering, current_settings, get_eps_modified_steering_pressed, modified_eps  # noqa: F401
 from opendbc.car.honda.values import CAR, CruiseButtons, CruiseSettings, HONDA_BOSCH, HONDA_BOSCH_CANFD, HONDA_BOSCH_RADARLESS, \
                                      HONDA_BOSCH_TJA_CONTROL, CarControllerParams
 from opendbc.car.interfaces import CarControllerBase
@@ -240,6 +241,8 @@ class CarController(CarControllerBase):
     self.lkas_hud_key = None
     self.lkas_state_change_frames = 0
     self.tja_control = CP.carFingerprint in HONDA_BOSCH_TJA_CONTROL
+    self.modified_eps_steering = ModifiedEpsSteering() if modified_eps(CP) else None
+    self.modified_eps_settings = None
     self.param_writer = HondaParamWriter()
 
     self.braking = False
@@ -540,13 +543,18 @@ class CarController(CarControllerBase):
         self.nidec_pid.reset()
 
     # *** rate limit steer ***
-    limited_torque = rate_limit(actuators.torque, self.last_torque, -self.params.STEER_DELTA_DOWN * DT_CTRL,
-                                self.params.STEER_DELTA_UP * DT_CTRL)
-    if (self.CP.carFingerprint == CAR.ACURA_MDX_3G) and \
-        (self.apply_brake_last > 0 or self.new_accel < 1e-5): # lower steer limits while braking
-      brake_limit = float(233.0 / self.params.STEER_MAX)
-      limited_torque = float(np.clip(limited_torque, -brake_limit, brake_limit))
-    self.last_torque = limited_torque if CS.steer_control_active else 0.0
+    if self.modified_eps_steering is not None:
+      limited_torque, lkas_active, _ = self.modified_eps_steering.update(CC, CS, current_settings(self.modified_eps_settings))
+      self.last_torque = limited_torque
+    else:
+      limited_torque = rate_limit(actuators.torque, self.last_torque, -self.params.STEER_DELTA_DOWN * DT_CTRL,
+                                  self.params.STEER_DELTA_UP * DT_CTRL)
+      if (self.CP.carFingerprint == CAR.ACURA_MDX_3G) and \
+          (self.apply_brake_last > 0 or self.new_accel < 1e-5): # lower steer limits while braking
+        brake_limit = float(233.0 / self.params.STEER_MAX)
+        limited_torque = float(np.clip(limited_torque, -brake_limit, brake_limit))
+      self.last_torque = limited_torque if CS.steer_control_active else 0.0
+      lkas_active = CC.latActive
 
     # *** apply brake hysteresis ***
     pre_limit_brake, self.braking, self.brake_steady = actuator_hysteresis(brake, self.braking, self.brake_steady,
@@ -653,7 +661,7 @@ class CarController(CarControllerBase):
         can_sends.append((addr, dat, self.CAN.camera))
 
     # Send steering command.
-    can_sends.append(hondacan.create_steering_control(self.packer, self.CAN, apply_torque, CC.latActive, self.tja_control))
+    can_sends.append(hondacan.create_steering_control(self.packer, self.CAN, apply_torque, lkas_active, self.tja_control))
 
     wind_brake_ms2 = np.interp(CS.out.vEgo, [0.0, 13.4, 22.4, 31.3, 40.2], [0.000, 0.049, 0.136, 0.267, 0.441]) # in m/s2 units
 

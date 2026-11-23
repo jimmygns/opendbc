@@ -81,12 +81,16 @@ class CarControllerParams:
         steer_max = 3840
       torque_bp, torque_v = [0, steer_max], [0, steer_max]
 
+    if (CP.flags & HondaFlags.EPS_MODIFIED) and (CP.carFingerprint == CAR.HONDA_CRV_5G):
+      torque_bp, torque_v = [0, 4096], [0, 4096]
+
     self.STEER_MAX = torque_bp[-1]
     # mirror of list (assuming first item is zero) for interp of signed request
     # values and verify that both arrays begin at zero
     assert torque_bp[0] == 0
     assert torque_v[0] == 0
     self.STEER_LOOKUP_BP = [v * -1 for v in torque_bp][1:][::-1] + list(torque_bp)
+    self.STEER_LOOKUP = self.STEER_LOOKUP_BP
     self.STEER_LOOKUP_V = [v * -1 for v in torque_v][1:][::-1] + list(torque_v)
 
 
@@ -125,6 +129,8 @@ class HondaFlags(IntFlag):
   BOSCH_TJA_CONTROL = 4096
   LKAS_MINSPEED_CUTOFF = 8192
   HYBRID_ALT_BRAKEHOLD = 16384  # Some Nidec Hybrids use a different brakehold
+  EPS_MODIFIED = 32768
+  VGR_CRV_TLA_A040 = 65536
 
 
 # Car button codes
@@ -601,3 +607,9 @@ FW_QUERY_CONFIG = FwQueryConfig(
     # (Ecu.unknown, 0x18DAB3F1, None),
   ],
 )
+
+MODIFIED_EPS_FW = {
+  CAR.HONDA_CRV_5G: (
+    b'39990-TLA,A220\x00\x00',
+  ),
+}
