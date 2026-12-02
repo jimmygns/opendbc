@@ -90,8 +90,12 @@ def fingerprint(can_recv: CanRecvCallable, can_send: CanSendCallable, set_obd_mu
 
   start_time = time.monotonic()
   if not skip_fw_query:
+    # A fuzzy fingerprint that left the car in dashcam mode means an ECU went unanswered or unrecognized. On the car it
+    # is not reused, so the next start queries again instead of staying in dashcam until the manager restarts.
+    retry_query = cached_params is not None and cached_params.fuzzyFingerprint and cached_params.dashcamOnly and \
+                  not os.environ.get("REPLAY")
     if cached_params is not None and cached_params.brand != "mock" and len(cached_params.carFw) > 0 and \
-       (cached_params.carVin != VIN_UNKNOWN or os.environ.get("REPLAY")) and not disable_fw_cache:
+       (cached_params.carVin != VIN_UNKNOWN or os.environ.get("REPLAY")) and not disable_fw_cache and not retry_query:
       carlog.warning("Using cached CarParams")
       vin_rx_addr, vin_rx_bus, vin = -1, -1, cached_params.carVin
       car_fw = list(cached_params.carFw)

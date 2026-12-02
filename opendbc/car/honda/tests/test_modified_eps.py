@@ -1,9 +1,11 @@
+import os
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 
-from opendbc.car import DT_CTRL, gen_empty_fingerprint, structs
+from opendbc.car import DT_CTRL, car_helpers, gen_empty_fingerprint, structs
 from opendbc.car.docs import get_params_for_docs
 from opendbc.car.fw_versions import match_fw_to_car
 from opendbc.car.honda.hondacan import CanBus
@@ -155,6 +157,40 @@ class TestCrv2020ModifiedEps(unittest.TestCase):
     self.assertFalse(_params(CAR.HONDA_CRV_5G, []).dashcamOnly)
     self.assertFalse(get_params_for_docs(CAR.HONDA_CRV_5G).dashcamOnly)
     self.assertFalse(_params(CAR.HONDA_CRV_HYBRID, firmware).dashcamOnly)
+
+  def test_missed_eps_read_is_queried_again_not_reused_from_cache(self):
+    complete = [
+      structs.CarParams.CarFw(ecu=ecu, address=addr, subAddress=0 if sub is None else sub, fwVersion=ver, brand="honda")
+      for (ecu, addr, sub), ver in CRV_2020_BASELINE.items()
+    ]
+    without_eps = [fw for (ecu, _, _), fw in zip(CRV_2020_BASELINE, complete, strict=True) if ecu != Ecu.eps]
+    vin = "2HKRW2H59LH600001"
+
+    def cached_params(firmware, fuzzy, dashcam):
+      cp = structs.CarParams()
+      cp.brand, cp.carVin, cp.carFw, cp.fuzzyFingerprint, cp.dashcamOnly = "honda", vin, firmware, fuzzy, dashcam
+      return cp.as_reader()
+
+    def run(cached):
+      # A silent bus: only the cache or the (mocked) firmware query can identify the car
+      with mock.patch.object(car_helpers, "get_vin", return_value=(-1, -1, vin)), \
+           mock.patch.object(car_helpers, "get_present_ecus", return_value=set()), \
+           mock.patch.object(car_helpers, "get_fw_versions_ordered", return_value=complete) as query:
+        candidate, _, _, car_fw, _, exact = car_helpers.fingerprint(lambda wait_for_one=False: [[]], lambda msgs: None, lambda obd: None, cached)
+      return query.called, candidate, exact, any(fw.ecu == "eps" for fw in car_fw)
+
+    # An exact fingerprint is reused as before: no query
+    self.assertEqual(run(cached_params(complete, fuzzy=False, dashcam=False)), (False, CAR.HONDA_CRV_5G, True, True))
+
+    # The missed EPS read (fuzzy, and dashcam by the guard above) is not: the next start queries again and finds the EPS
+    self.assertEqual(run(cached_params(without_eps, fuzzy=True, dashcam=True)), (True, CAR.HONDA_CRV_5G, True, True))
+
+    # A fuzzy fingerprint that did not end in dashcam is reused as before
+    self.assertEqual(run(cached_params(without_eps, fuzzy=True, dashcam=False)), (False, CAR.HONDA_CRV_5G, False, False))
+
+    # Replays keep their logged CarParams whatever the match was
+    with mock.patch.dict(os.environ, {"REPLAY": "1"}):
+      self.assertEqual(run(cached_params(without_eps, fuzzy=True, dashcam=True)), (False, CAR.HONDA_CRV_5G, False, False))
 
   def test_eps_modified_feedforward_banding(self):
     ptm_cp = _params(CAR.HONDA_CRV_5G, [_eps_fw(b'39990-TLA,A220\x00\x00')])
