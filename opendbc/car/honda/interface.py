@@ -120,6 +120,11 @@ class CarInterface(CarInterfaceBase):
       ret.flags |= HondaFlags.EPS_MODIFIED.value
     elif modified_eps:
       ret.dashcamOnly = True
+    elif not docs and candidate in MODIFIED_EPS_FW and len(car_fw) > 0 and not eps_observations:
+      # Fail closed: this platform has a supported PTM image, which needs its own lateral controller. When the EPS does
+      # not answer the firmware query the car still fingerprints (fuzzy matching never needs the EPS), and a PTM car
+      # would steer on the stock tune. The docs, and callers that pass no firmware at all, are left alone.
+      ret.dashcamOnly = True
 
     vgr_profile = get_honda_vgr_profile(car_fw)
     if vgr_profile is not None:

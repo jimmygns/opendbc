@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import numpy as np
 
 from opendbc.car import DT_CTRL, gen_empty_fingerprint, structs
+from opendbc.car.docs import get_params_for_docs
 from opendbc.car.fw_versions import match_fw_to_car
 from opendbc.car.honda.hondacan import CanBus
 from opendbc.car.honda.interface import CarInterface, MODIFIED_EPS_KF_SPEED_BP, MODIFIED_EPS_KF_V
@@ -125,6 +126,35 @@ class TestCrv2020ModifiedEps(unittest.TestCase):
     self.assertTrue(cp.dashcamOnly)
     self.assertFalse(bool(cp.flags & HondaFlags.EPS_MODIFIED))
     self.assertFalse(modified_eps(cp))
+
+  def test_eps_that_did_not_answer_stays_dashcam(self):
+    # What a missed EPS firmware read looks like: every other ECU of the cohort answered
+    firmware = [
+      structs.CarParams.CarFw(ecu=ecu, address=addr, subAddress=0 if sub is None else sub, fwVersion=ver, brand="honda")
+      for (ecu, addr, sub), ver in CRV_2020_BASELINE.items() if ecu != Ecu.eps
+    ]
+
+    # The car still fingerprints, because fuzzy matching never needs the EPS
+    exact, matches = match_fw_to_car(firmware, "", log=False)
+    self.assertFalse(exact)
+    self.assertEqual(matches, {CAR.HONDA_CRV_5G})
+
+    # A PTM car cannot be told from a stock one here, so neither steers
+    cp = _params(CAR.HONDA_CRV_5G, firmware)
+    self.assertTrue(cp.dashcamOnly)
+    self.assertFalse(bool(cp.flags & HondaFlags.EPS_MODIFIED))
+    self.assertFalse(modified_eps(cp))
+
+    # A logging-only EPS response is not a firmware read
+    self.assertTrue(_params(CAR.HONDA_CRV_5G, firmware + [_eps_fw(b'39990-SERIAL,0000\x00\x00', logging=True)]).dashcamOnly)
+
+    # Unchanged: an EPS that answered, callers that pass no firmware at all (replays, tests), the docs (which pass one
+    # placeholder entry), and platforms without a PTM image
+    self.assertFalse(_params(CAR.HONDA_CRV_5G, firmware + [_eps_fw(b'39990-TLA-A220\x00\x00')]).dashcamOnly)
+    self.assertFalse(_params(CAR.HONDA_CRV_5G, firmware + [_eps_fw(b'39990-TLA,A220\x00\x00')]).dashcamOnly)
+    self.assertFalse(_params(CAR.HONDA_CRV_5G, []).dashcamOnly)
+    self.assertFalse(get_params_for_docs(CAR.HONDA_CRV_5G).dashcamOnly)
+    self.assertFalse(_params(CAR.HONDA_CRV_HYBRID, firmware).dashcamOnly)
 
   def test_eps_modified_feedforward_banding(self):
     ptm_cp = _params(CAR.HONDA_CRV_5G, [_eps_fw(b'39990-TLA,A220\x00\x00')])
