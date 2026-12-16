@@ -4,13 +4,26 @@ from opendbc.car import get_safety_config, structs, uds
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.disable_ecu import disable_ecu, clear_all_dtcs, clear_ecu_dtcs
 from opendbc.car.honda.hondacan import CanBus
-from opendbc.car.honda.values import CarControllerParams, HondaFlags, CAR, HondaSafetyFlags
+from opendbc.car.honda.steer_ratio import HONDA_VGR_PROFILE_FLAGS, get_honda_vgr_profile
+from opendbc.car.honda.values import CarControllerParams, HondaFlags, CAR, HondaSafetyFlags, MODIFIED_EPS_FW
 from opendbc.car.honda.carcontroller import CarController
 from opendbc.car.honda.carstate import CarState
 from opendbc.car.honda.radar_interface import RadarInterface
 from opendbc.car.interfaces import CarInterfaceBase
 
 TransmissionType = structs.CarParams.TransmissionType
+
+MODIFIED_EPS_KF_SPEED_BP = [0., 25. * CV.MPH_TO_MS - 1e-3, 25. * CV.MPH_TO_MS, 50. * CV.MPH_TO_MS]
+MODIFIED_EPS_KF_V = [2.4e-6, 1.8e-6, 3.6e-6, 6.0e-6]
+
+
+def _modified_eps_tune(ret: structs.CarParams) -> None:
+  bp = list(MODIFIED_EPS_KF_SPEED_BP)
+  ret.lateralTuning.pid.kpBP, ret.lateralTuning.pid.kpV = [bp, [0.018, 0.024, 0.048, 0.060]]
+  ret.lateralTuning.pid.kiBP, ret.lateralTuning.pid.kiV = [bp, [0.006, 0.008, 0.016, 0.020]]
+  ret.lateralTuning.pid.kf = 3.6e-6
+  ret.steerAtStandstill = True
+  ret.minSteerSpeed = -1.0
 
 
 class CarInterface(CarInterfaceBase):
@@ -97,10 +110,20 @@ class CarInterface(CarInterfaceBase):
       # ret.longitudinalTuning.kiV = [1.2, 0.8, 0.5]
       pass  # moved to opendbc controller
 
-    # Disable control if EPS mod detected
-    for fw in car_fw:
-      if fw.ecu == "eps" and b"," in fw.fwVersion:
-        ret.dashcamOnly = True
+    # Allow validated PTM EPS firmware (CR-V 5G 39990-TLA,A220); keep dashcamOnly on unrecognized EPS mods.
+    eps_observations = [fw for fw in car_fw if fw.ecu == "eps" and not fw.logging]
+    modified_eps = any(b"," in fw.fwVersion for fw in eps_observations)
+    eps_modified = bool(modified_eps) and all(
+      fw.address == 0x18DA30F1 and fw.subAddress == 0 and
+      fw.fwVersion in MODIFIED_EPS_FW.get(candidate, ()) for fw in eps_observations)
+    if eps_modified:
+      ret.flags |= HondaFlags.EPS_MODIFIED.value
+    elif modified_eps:
+      ret.dashcamOnly = True
+
+    vgr_profile = get_honda_vgr_profile(car_fw)
+    if vgr_profile is not None:
+      ret.flags |= int(HONDA_VGR_PROFILE_FLAGS[vgr_profile])
 
     if candidate == CAR.HONDA_CIVIC:
       ret.lateralTuning.pid.kpV, ret.lateralTuning.pid.kiV = [[1.1], [0.33]]
@@ -128,7 +151,11 @@ class CarInterface(CarInterfaceBase):
       ret.wheelSpeedFactor = 1.025
 
     elif candidate == CAR.HONDA_CRV_5G:
-      ret.lateralTuning.pid.kpV, ret.lateralTuning.pid.kiV = [[0.64], [0.192]]
+      if eps_modified:
+        ret.flags &= ~HondaFlags.LKAS_MINSPEED_CUTOFF.value
+        _modified_eps_tune(ret)
+      else:
+        ret.lateralTuning.pid.kpV, ret.lateralTuning.pid.kiV = [[0.64], [0.192]]
       ret.wheelSpeedFactor = 1.025
 
     elif candidate == CAR.HONDA_CRV_HYBRID:
@@ -329,6 +356,16 @@ class CarInterface(CarInterfaceBase):
           communication_control = bytes([uds.SERVICE_TYPE.COMMUNICATION_CONTROL, 0x80 | uds.CONTROL_TYPE.DISABLE_RX_DISABLE_TX,
                                          uds.MESSAGE_TYPE.NORMAL_AND_NETWORK_MANAGEMENT])
         disable_ecu(can_recv, can_send, bus=CanBus(CP).pt, addr=0x18DAB0F1, com_cont_req=communication_control)
+
+  @staticmethod
+  def get_steer_feedforward_eps_modified(desired_angle, v_ego):
+    kf_scale = float(np.interp(v_ego, MODIFIED_EPS_KF_SPEED_BP, MODIFIED_EPS_KF_V)) / 3.6e-6
+    return kf_scale * desired_angle * (v_ego ** 2)
+
+  def get_steer_feedforward_function(self):
+    if self.CP.flags & HondaFlags.EPS_MODIFIED:
+      return self.get_steer_feedforward_eps_modified
+    return self.get_steer_feedforward_default
 
   @staticmethod
   def deinit(CP, can_recv, can_send):
