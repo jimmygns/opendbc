@@ -191,6 +191,10 @@ static bool rx_hook_copy(const CANPacket_t *msg) {
   bool whitelisted = get_addr_check_index(msg, safety_setup.current_safety_config.rx_checks, safety_setup.current_safety_config.rx_checks_len) != -1;
   if (valid && whitelisted) {
     safety_setup.current_hooks->rx(msg);
+  } else if (!whitelisted && (safety_setup.current_hooks->optional_rx != NULL)) {
+    safety_setup.current_hooks->optional_rx(msg);
+  } else {
+    // invalid whitelisted message or no optional hook
   }
 
   // Handles gas, brake, and regen paddle

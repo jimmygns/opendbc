@@ -100,6 +100,9 @@ class HondaSafetyFlags(IntFlag):
   # RLX: a bridge panda relays the stock camera's LKAS_HUD from the steer bus onto the powertrain bus
   RLX_STEER_BRIDGE = 64
   NO_ENGINE_DATA_MSG = 128
+  # Modified-EPS angle mode (honda.h HONDA_PARAM_ANGLE): with a 4-bit angle profile in param bits 15:13 and bit 8 (256),
+  # runs protocol v3 angle frames (HondaFlags.MEPS_ANGLE_MODE) on Nidec or classic Bosch.
+  ANGLE = 4096
 
 
 class HondaFlags(IntFlag):
@@ -125,6 +128,14 @@ class HondaFlags(IntFlag):
   BOSCH_TJA_CONTROL = 4096
   LKAS_MINSPEED_CUTOFF = 8192
   HYBRID_ALT_BRAKEHOLD = 16384  # Some Nidec Hybrids use a different brakehold
+  EPS_MODIFIED = 32768
+  # modified-EPS angle mode (meps/): openpilot sends an angle target in 0xE4 instead of a torque, only once 0x6A4
+  # reports an angle build in mode 1 (meps/angle_mode.py). Chosen at startup.
+  MEPS_ANGLE_MODE = 65536
+  # an angle EPS image the owner declares (meps/angle_mode.declare_angle_eps) because the EPS cannot be queried: the
+  # 9th-gen Accord's T2F EPS has no CAN diagnostics. Stands in for the '+' firmware version; the 0x6A4 build interlock
+  # still decides whether anything steers.
+  EPS_DECLARED = 131072
 
 
 # Car button codes
@@ -510,6 +521,32 @@ class CAR(Platforms):
   )
 
 
+def is_angle_image(fw_version: bytes) -> bool:
+  """An angle image: '+' in both separator slots (39990+TJB+A220; EPS build 0x0C on). Its torque mode is the STOCK
+  firmware (protocol v3 MODE 0), so it gets the stock tune and calibration whenever angle mode is off."""
+  return fw_version[5:6] == b"+" and fw_version[9:10] == b"+"
+
+
+# EPS images openpilot talks to the 0x6A4 interlock on (HondaFlags.EPS_MODIFIED): angle PTM images, '+' in both separator
+# slots (angle_profiles.py rows; builds 0x15/0x16), and the Clarity's ',' image, whose 0x6A4 announcement tells whether it
+# is an angle build. Any other modified EPS image outside this allowlist goes dashcam only (interface.py). Angle Mode off,
+# or no angle build announced, steers as a stock EPS: stock tune, stock maps.
+MODIFIED_EPS_FW = {
+  CAR.HONDA_CLARITY: (b'39990-TRW,A020\x00\x00', b'39990+TRW+A020\x00\x00'),
+  CAR.HONDA_CIVIC: (b'39990+TBA+A030\x00\x00', b'39990+TEG+A010\x00\x00'),
+  CAR.HONDA_CIVIC_BOSCH: (b'39990+TGG+A120\x00\x00', b'39990+TBA+C020\x00\x00', b'39990+TBA+C120\x00\x00'),
+  CAR.HONDA_CRV_5G: (b'39990+TLA+A040\x00\x00', b'39990+TLA+A220\x00\x00'),
+  CAR.HONDA_INSIGHT: (b'39990+TXM+A040\x00\x00',),
+  CAR.ACURA_RDX_3G: (b'39990+TJB+A220\x00\x00',),
+  CAR.ACURA_RDX_3G_MMR: (b'39990+TJB+A220\x00\x00',),
+  CAR.HONDA_RIDGELINE: (b'39990+T6Z+A110\x00\x00',),
+  CAR.HONDA_PILOT: (b'39990+TG7+A070\x00\x00', b'39990+TG7+A060\x00\x00'),
+  CAR.HONDA_ODYSSEY: (b'39990+THR+A020\x00\x00',),
+  CAR.HONDA_FIT: (b'39990+T5R+C030\x00\x00',),
+  CAR.HONDA_ACCORD: (b'39990+TVA+A160\x00\x00',),
+}
+
+
 DBC = CAR.create_dbc_map()
 
 
@@ -542,7 +579,7 @@ HONDA_ALT_VERSION_RESPONSE = bytes([uds.SERVICE_TYPE.READ_DATA_BY_IDENTIFIER + 0
 
 
 FW_QUERY_CONFIG = FwQueryConfig(
-  fw_version_regex=br"[A-Z0-9]{5}-[A-Z0-9]{3}(-|,)[A-Z0-9]{4}(\x00){2}$",
+  fw_version_regex=br"[A-Z0-9]{5}(-|,|\+)[A-Z0-9]{3}(-|,|\+)[A-Z0-9]{4}(\x00){2}$",  # "+": angle PTM EPS images
   requests=[
     # Currently used to fingerprint
     Request(
@@ -584,6 +621,8 @@ FW_QUERY_CONFIG = FwQueryConfig(
               CAR.HONDA_E_ADVANCE, CAR.HONDA_INSIGHT, CAR.HONDA_NBOX_2G, CAR.ACURA_MDX_4G,
               CAR.HONDA_ACCORD_9G, CAR.ACURA_RLX_PRE_MMR, CAR.ACURA_MDX_3G, CAR.ACURA_RLX,
               *[c for c in CAR if c.config.flags & (HondaFlags.BOSCH_ALT_RADAR | HondaFlags.BOSCH_RADARLESS | HondaFlags.BOSCH_CANFD)]],
+    # Real Clarities do not always answer the fwdRadar query (often answering EPS, VSA, and SRS only).
+    Ecu.fwdRadar: [CAR.HONDA_CLARITY],
   },
   extra_ecus=[
     (Ecu.combinationMeter, 0x18da60f1, None),

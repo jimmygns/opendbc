@@ -11,6 +11,10 @@ from opendbc.car.common.conversions import Conversions as CV
 from opendbc.can import CANPacker
 from opendbc.car import ACCELERATION_DUE_TO_GRAVITY, Bus, DT_CTRL, rate_limit, make_tester_present_msg, structs
 from opendbc.car.honda import hondacan
+from opendbc.car.honda.meps import protocol as meps_protocol
+from opendbc.car.honda.meps.angle_mode import ENGAGE_FADE_S, RAW_PER_DEG, AngleModeSender, angle_mode
+from opendbc.car.honda.meps.angle_profiles import angle_profile
+from opendbc.car.honda.meps.modified_eps import below_min_steer_speed, current_settings
 from opendbc.car.honda.values import CAR, CruiseButtons, CruiseSettings, HondaFlags, CarControllerParams
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.common.pid import PIDController
@@ -240,6 +244,12 @@ class CarController(CarControllerBase):
     self.lkas_hud_key = None
     self.lkas_state_change_frames = 0
     self.tja_control = bool(CP.flags & HondaFlags.BOSCH_TJA_CONTROL)
+    # angle mode (protocol v3, meps/protocol.py): rack-linear, with the sender's limits from panda's row for the car
+    # (angle_profiles.py)
+    profile = angle_profile(CP) if angle_mode(CP) else None
+    self.angle_sender = AngleModeSender(profile) if profile is not None else None
+    self.apply_angle_raw = 0
+    self.modified_eps_settings = None   # openpilot attaches the angle-mode settings (Min Steer Speed, rate limit, override follow)
     self.param_writer = HondaParamWriter()
 
     self.braking = False
@@ -540,12 +550,22 @@ class CarController(CarControllerBase):
         self.nidec_pid.reset()
 
     # *** rate limit steer ***
-    limited_torque = rate_limit(actuators.torque, self.last_torque, -self.params.STEER_DELTA_DOWN * DT_CTRL,
-                                self.params.STEER_DELTA_UP * DT_CTRL)
-    if (self.CP.carFingerprint == CAR.ACURA_MDX_3G) and \
-        (self.apply_brake_last > 0 or self.new_accel < 1e-5): # lower steer limits while braking
-      brake_limit = float(233.0 / self.params.STEER_MAX)
-      limited_torque = float(np.clip(limited_torque, -brake_limit, brake_limit))
+    angle_ready = (self.angle_sender is not None and CS.eps_cal_status.angle_ready and CS.linear_angle.steer_ok)
+    if self.angle_sender is not None:
+      # Builds 0x15/0x16 own the whole override law (authority law and backstop inside the EPS): a driver press changes nothing
+      # here, the frames stay DRIVE with the plan as the target and the EPS lets go of the wheel by itself. Angle Mode off or
+      # no angle build announced has no angle sender: that is the stock torque path below.
+      limited_torque = 0.0
+      mset = current_settings(self.modified_eps_settings)
+      lkas_active = bool(CC.latActive and not below_min_steer_speed(CS.out.vEgo, mset.min_steer_speed_mph))
+    else:
+      limited_torque = rate_limit(actuators.torque, self.last_torque, -self.params.STEER_DELTA_DOWN * DT_CTRL,
+                                  self.params.STEER_DELTA_UP * DT_CTRL)
+      if (self.CP.carFingerprint == CAR.ACURA_MDX_3G) and \
+          (self.apply_brake_last > 0 or self.new_accel < 1e-5): # lower steer limits while braking
+        brake_limit = float(233.0 / self.params.STEER_MAX)
+        limited_torque = float(np.clip(limited_torque, -brake_limit, brake_limit))
+      lkas_active = CC.latActive
     self.last_torque = limited_torque if CS.steer_control_active else 0.0
 
     # *** apply brake hysteresis ***
@@ -566,7 +586,7 @@ class CarController(CarControllerBase):
 
     speed_val = np.clip(round(CS.out.vEgo * CV.MS_TO_MPH / 5.0) * 5, 5, 60)
     currentLatSpeed = f"{speed_val:02d}"
-    if currentLatSpeed in self.latFactors and not CS.out.steeringPressed and CS.steer_control_active:
+    if self.angle_sender is None and currentLatSpeed in self.latFactors and not CS.out.steeringPressed and CS.steer_control_active:
       if abs(limited_torque) > 0.9 and self.latFactors[currentLatSpeed] > abs(CS.out.steeringAngleDeg):
         self.latFactors[currentLatSpeed] /= 1.001
       if abs(limited_torque) < 0.9 and self.latFactors[currentLatSpeed] < abs(CS.out.steeringAngleDeg):
@@ -653,7 +673,23 @@ class CarController(CarControllerBase):
         can_sends.append((addr, dat, self.CAN.camera))
 
     # Send steering command.
-    can_sends.append(hondacan.create_steering_control(self.packer, self.CAN, apply_torque, CC.latActive, self.tja_control))
+    v3_byte2 = None
+    if self.angle_sender is not None:
+      # protocol v3 (meps/protocol.py, builds 0x15/0x16): angle frames carry the marker in byte 2 (0x4C DRIVE: bits 3:2 = 3,
+      # request 0, bit 6); byte 3 stays 0; STANDBY (0x0D, target 0) while not steering. Never a YIELD frame: the EPS owns
+      # the override law. Targets go out only while 0x6A4 reports the v3 build ready (angle_ready); any other firmware
+      # ignores these frames (request 0) and eps_cal_status faults it, so nothing steers.
+      settings = current_settings(self.modified_eps_settings)
+      self.apply_angle_raw, sent = self.angle_sender.update(
+        lkas_active, actuators.steeringAngleDeg, CS.out.steeringAngleDeg, CS.out.vEgo, angle_ready,
+        CS.out.steeringRateDeg, ENGAGE_FADE_S, rate_limit_deg_s=settings.angle_rate_limit_deg_s,
+        driver_pressed=bool(CS.out.steeringPressed), override_follow=settings.override_follow)
+      v3_byte2 = meps_protocol.V3_DRIVE if sent else meps_protocol.V3_STANDBY
+      apply_torque = self.apply_angle_raw if sent else 0
+      lkas_active = sent
+      CS.eps_cal_status.note_angle_request(sent, self.apply_angle_raw / RAW_PER_DEG)
+    can_sends.append(hondacan.create_steering_control(self.packer, self.CAN, apply_torque, lkas_active, self.tja_control,
+                                                      v3_byte2=v3_byte2))
 
     wind_brake_ms2 = np.interp(CS.out.vEgo, [0.0, 13.4, 22.4, 31.3, 40.2], [0.000, 0.049, 0.136, 0.267, 0.441]) # in m/s2 units
 
@@ -1203,7 +1239,9 @@ class CarController(CarControllerBase):
 
       steering_available = CS.out.cruiseState.available and CS.out.vEgo > max(self.params.STEER_GLOBAL_MIN_SPEED, self.CP.minSteerSpeed)
       reduced_steering = CS.out.steeringPressed
-      if self.CP.flags & HondaFlags.BOSCH:
+      if self.angle_sender is not None:
+        steer_maxed = False
+      elif self.CP.flags & HondaFlags.BOSCH:
         steer_maxed = abs(apply_torque) >= self.params.STEER_MAX
       else:
         steer_maxed = (abs(apply_torque) >= self.params.STEER_MAX) or not (CS.steer_control_active)
@@ -1318,6 +1356,10 @@ class CarController(CarControllerBase):
       new_actuators.gas = float(self.average_factor)
       new_actuators.brake = float(self.sat_accel)
       new_actuators.torqueOutputCan = float(self.speed_factors["low"])
+    if self.angle_sender is not None:
+      new_actuators.torque = 0.
+      new_actuators.torqueOutputCan = 0.
+      new_actuators.steeringAngleDeg = self.angle_sender.out_angle
 
     if self.frame % 6000 == 0:
       if self.CP.flags & HondaFlags.BOSCH:

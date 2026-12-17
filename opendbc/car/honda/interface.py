@@ -4,7 +4,7 @@ from opendbc.car import get_safety_config, structs, uds
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.disable_ecu import disable_ecu, clear_all_dtcs, clear_ecu_dtcs
 from opendbc.car.honda.hondacan import CanBus
-from opendbc.car.honda.values import CarControllerParams, HondaFlags, CAR, HondaSafetyFlags
+from opendbc.car.honda.values import CarControllerParams, HondaFlags, CAR, HondaSafetyFlags, MODIFIED_EPS_FW
 from opendbc.car.honda.carcontroller import CarController
 from opendbc.car.honda.carstate import CarState
 from opendbc.car.honda.radar_interface import RadarInterface
@@ -97,10 +97,18 @@ class CarInterface(CarInterfaceBase):
       # ret.longitudinalTuning.kiV = [1.2, 0.8, 0.5]
       pass  # moved to opendbc controller
 
-    # Disable control if EPS mod detected
-    for fw in car_fw:
-      if fw.ecu == "eps" and b"," in fw.fwVersion:
-        ret.dashcamOnly = True
+    # logging-only queries (e.g. the EPS serial number) are not firmware images; counting them would make
+    # allowlisted modified EPS images look unknown and force dashcam.
+    eps_observations = [fw for fw in car_fw if fw.ecu == "eps" and not fw.logging]
+    # "," marks a modified (PTM) image, "+" a PTM 2.0 / angle PTM image; unknown ones go dashcam
+    modified_eps = any(b"," in fw.fwVersion or b"+" in fw.fwVersion for fw in eps_observations)
+    eps_addressed = all(fw.address == 0x18DA30F1 and fw.subAddress == 0 for fw in eps_observations)
+    eps_modified = bool(modified_eps) and eps_addressed and all(
+      fw.fwVersion in MODIFIED_EPS_FW.get(candidate, ()) for fw in eps_observations)
+    if eps_modified:
+      ret.flags |= HondaFlags.EPS_MODIFIED.value
+    elif modified_eps:
+      ret.dashcamOnly = True
 
     if candidate == CAR.HONDA_CIVIC:
       ret.lateralTuning.pid.kpV, ret.lateralTuning.pid.kiV = [[1.1], [0.33]]

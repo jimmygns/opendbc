@@ -175,6 +175,9 @@ class HondaBase(common.CarSafetyTest):
       self.assertTrue(self._tx(self._send_steer_msg(0x0000)))
       self.assertEqual(controls_allowed, self._tx(self._send_steer_msg(0x1000)))
       self.assertEqual(controls_allowed, self._tx(self._send_steer_msg(1)))
+      # torque config never allows protocol v3 angle marker (0xE4 byte 2 bits 3:2 == 3)
+      for b2 in (0x4C, 0x0D, 0x0C):
+        self.assertFalse(self._tx(common.make_msg(self.STEER_BUS, 0xE4, dat=bytes([0, 0, b2, 0, 0]))))
 
   def test_vehicle_moving(self):
     # XMISSION_SPEED is 0.01 kph per bit: 0.01 sets only the low byte, 2.56 only the high byte

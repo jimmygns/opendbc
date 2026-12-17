@@ -29,6 +29,10 @@ static inline int safety_max_int(int a, int b) {
   return (a > b) ? a : b;
 }
 
+static inline float safety_min_float(float a, float b) {
+  return (a < b) ? a : b;
+}
+
 static inline float safety_max_float(float a, float b) {
   return (a > b) ? a : b;
 }

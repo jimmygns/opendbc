@@ -29,6 +29,28 @@
 #define HONDA_ALT_BRAKE_ADDR_CHECK(pt_bus)                                                                                              \
   {.msg = {{0x1BE, (pt_bus), 3, 50U, .max_counter = 3U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  /* BRAKE_MODULE */  \
 
+// Modified-EPS protocol v3 angle mode measured-angle sources
+#define HONDA_ANGLE_LINEAR_ADDR_CHECK(pt_bus)                                                                                           \
+  {.msg = {{0x6A2, (pt_bus), 8, 100U, .max_counter = 3U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  /* EPS_LINEAR_ANGLE */  \
+
+#define HONDA_ANGLE_TVA_ADDR_CHECK(pt_bus)                                                                                              \
+  {.msg = {{0x14A, (pt_bus), 8, 100U, .max_counter = 3U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  /* STEERING_SENSORS */  \
+
+#define HONDA_ANGLE_CARRY_ADDR_CHECKS(pt_bus)                                                                                           \
+  {.msg = {{0x156, (pt_bus), 6, 100U, .max_counter = 3U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  /* STEERING_SENSORS */  \
+  {.msg = {{0x18F, (pt_bus), 7, 100U, .max_counter = 3U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  /* STEER_STATUS */      \
+
+#define HONDA_PARAM_ANGLE 4096U
+#define HONDA_PARAM_ANGLE_PROFILE_SHIFT 13U
+#define HONDA_PARAM_ANGLE_PROFILE_MASK 0xE000U  // bits 15:13: profile bits 2:0
+#define HONDA_PARAM_ANGLE_PROFILE_HI 256U       // bit 8: profile bit 3, only with HONDA_PARAM_ANGLE
+#define HONDA_ANGLE_PROFILE_TVA 8U              // 2018-22 Accord: EPS behind gateway, measured angle inverted from 0x14A
+#define HONDA_ANGLE_PROFILE_CARRY 10U           // RDX TJB carry build: low byte in 0x18F, high bits from 0x156
+#define HONDA_ANGLE_MEAS_TIMEOUT_US 50000U
+#define HONDA_ANGLE_MAX_LINEAR 5784             // 0.1 deg: 578.4 deg rack-linear cap
+#define HONDA_ANGLE_CARRY_S156_AGE_US 20000U
+#define HONDA_ANGLE_CARRY_JUMP_MAX 128
+
 #define HONDA_BTN_MAIN 1U
 #define HONDA_BTN_CANCEL 2U
 #define HONDA_BTN_SET 3U
@@ -65,6 +87,320 @@ static uint8_t honda_get_counter(const CANPacket_t *msg) {
   return (msg->data[counter_byte] >> 4U) & 0x3U;
 }
 
+// Angle-mode EPS (safety param HONDA_PARAM_ANGLE with a 4-bit angle profile), protocol v3 (car/honda/meps/protocol.py,
+// builds 0x15 and 0x16). The modified EPS firmware reads 0xE4 bytes 0-1 as a steering-wheel angle target in its
+// rack-linear angle (0.1 deg, 0x14A sign) when byte 2 = 0x4C DRIVE (bits 3:2 = 3, request 0, bit 6 set; byte 3 zero).
+// YIELD (0x0C) is blocked because the EPS owns the override law; STANDBY (0x0D with target 0) is allowed when not
+// steering. Profile 0 or > HONDA_ANGLE_VM_PROFILES never steers.
+static const AngleSteeringParams HONDA_ANGLE_VM_PARAMS[] = {
+  // measured on-center SR and understeer per platform (opendbc car/honda/meps/angle_profiles.py)
+  {.slip_factor = -0.000782f, .steer_ratio = 16.28f, .wheelbase = 2.66f},   // 1: HONDA_CRV_5G; HONDA_INSIGHT
+  {.slip_factor = -0.000448f, .steer_ratio = 14.99f, .wheelbase = 2.70f},   // 2: HONDA_CIVIC (Nidec)
+  {.slip_factor = -0.000638f, .steer_ratio = 16.0f, .wheelbase = 2.70f},    // 3: HONDA_CIVIC_BOSCH
+  {.slip_factor = -0.00035f, .steer_ratio = 17.81f, .wheelbase = 3.00f},    // 4: HONDA_ODYSSEY
+  {.slip_factor = -0.00075f, .steer_ratio = 18.01f, .wheelbase = 3.18f},    // 5: HONDA_RIDGELINE
+  {.slip_factor = -0.001329f, .steer_ratio = 17.47f, .wheelbase = 2.82f},   // 6: HONDA_PILOT
+  {.slip_factor = -0.000973f, .steer_ratio = 17.0f, .wheelbase = 2.53f},    // 7: HONDA_FIT
+  {.slip_factor = -0.0008f, .steer_ratio = 16.40f, .wheelbase = 2.83f},     // 8: HONDA_ACCORD (TVA build 0x15)
+  {.slip_factor = -0.0006125f, .steer_ratio = 15.435f, .wheelbase = 2.78f}, // 9: HONDA_ACCORD_9G (T2F EPS)
+  {.slip_factor = -0.00077f, .steer_ratio = 16.79f, .wheelbase = 2.75f},    // 10: ACURA_RDX_3G (TJB carry build)
+  {.slip_factor = -0.00049f, .steer_ratio = 17.38f, .wheelbase = 2.75f},    // 11: HONDA_CLARITY
+};
+
+static uint16_t honda_angle_profile_of(uint16_t param) {
+  uint16_t profile = (param & HONDA_PARAM_ANGLE_PROFILE_MASK) >> HONDA_PARAM_ANGLE_PROFILE_SHIFT;
+  if (GET_FLAG(param, HONDA_PARAM_ANGLE_PROFILE_HI)) {
+    profile |= 8U;
+  }
+  return profile;
+}
+
+static void honda_angle_reset(bool enabled, uint16_t param) {
+  safety_setup.honda_angle_mode = enabled;
+  safety_setup.honda_angle_profile = enabled ? honda_angle_profile_of(param) : 0U;
+  safety.honda_angle_last = 0;
+  safety.honda_angle_from_wheel = true;
+  safety.honda_angle_meas_seen = false;
+  safety.honda_angle_meas_ts = 0U;
+  safety.honda_angle_carry_s156_seen = false;
+  safety.honda_angle_carry_s156 = 0;
+  safety.honda_angle_carry_s156_ts = 0U;
+  safety.honda_angle_carry_prev_ok = false;
+  safety.honda_angle_carry_prev = 0;
+  safety.honda_angle_eps_latch = false;
+}
+
+static bool honda_angle_vm_valid(void) {
+  int num_profiles = SAFETY_ARRAY_LEN(HONDA_ANGLE_VM_PARAMS);
+  return (safety_setup.honda_angle_profile >= 1U) && ((int)safety_setup.honda_angle_profile <= num_profiles);
+}
+
+// x >= xs[0]: the jump table starts at 0 m/s and speed is clamped to at least 1 m/s
+static float honda_angle_interp(const float *xs, const float *ys, int n, float x) {
+  float ret = ys[n - 1];
+  for (int i = 0; i < (n - 1); i++) {
+    if (x < xs[i + 1]) {
+      ret = ys[i] + ((ys[i + 1] - ys[i]) * (x - xs[i]) / (xs[i + 1] - xs[i]));
+      break;
+    }
+  }
+  return ret;
+}
+
+// 3.6 m/s^2 angle, 0.1 deg (speed m/s, >= 1); 0 without a valid row
+static float honda_angle_accel_limit_vm(float speed) {
+  float lim = 0.0f;
+  if (honda_angle_vm_valid()) {
+    const AngleSteeringParams params = HONDA_ANGLE_VM_PARAMS[safety_setup.honda_angle_profile - 1U];
+    const float max_accel = ISO_LATERAL_ACCEL + (EARTH_G * AVERAGE_ROAD_ROLL);  // ~3.6 m/s^2
+    const float curvature_factor = get_curvature_factor(speed, params);
+    lim = get_angle_from_curvature(max_accel / (speed * speed), curvature_factor, params) * 10.0f;
+  }
+  return safety_min_float(lim, (float)HONDA_ANGLE_MAX_LINEAR);
+}
+
+// Floor division (b > 0) of signed ints: matches firmware arithmetic right shifts without shifting signed values
+static int honda_tva_fdiv(int a, int b) {
+  int q = a / b;
+  if (((a % b) != 0) && (a < 0)) {
+    q -= 1;
+  }
+  return q;
+}
+
+// TVA A160 0x14A STEER_ANGLE for motor counts d from EEPROM neutral (matches opendbc car/honda/meps/tva_angle.py)
+static int honda_tva_wire_of(int d) {
+  static const int X[8] = {0, 784, 1162, 1503, 1858, 2284, 4340, 11513};
+  static const int Y[8] = {0, 43, 59, 69, 73, 72, 45, -52};
+  const int ad = (d < 0) ? -d : d;
+  const int x = (ad * 45) / 512;  // ad >= 0: firmware >> 9
+  int y = Y[7];
+  if (x < X[7]) {
+    int i = 1;
+    while ((i < 7) && (x > X[i])) {
+      i++;
+    }
+    y = (((Y[i] - Y[i - 1]) * (x - X[i - 1])) / (X[i] - X[i - 1])) + Y[i - 1];
+  }
+  if (d < 0) {
+    y = -y;
+  }
+  const int lin = honda_tva_fdiv(honda_tva_fdiv(honda_tva_fdiv(d, 8) * 1159, 256) * 900, 16384);
+  return y + lin;
+}
+
+// 0x6A2 LINEAR_ANGLE for motor counts d
+static int honda_tva_theta_of(int d) {
+  return honda_tva_fdiv(d * 571, 16384);
+}
+
+// Binary search over motor counts: first d with wire_of(d) >= wire, or (upper) last d with wire_of(d) <= wire
+static int honda_tva_search(int wire, bool upper) {
+  const int HONDA_TVA_D_MAX = 160000;
+  int lo = -HONDA_TVA_D_MAX;
+  int hi = HONDA_TVA_D_MAX;
+  while (lo < hi) {
+    if (upper) {
+      const int mid = honda_tva_fdiv(lo + hi + 1, 2);
+      if (honda_tva_wire_of(mid) <= wire) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    } else {
+      const int mid = honda_tva_fdiv(lo + hi, 2);
+      if (honda_tva_wire_of(mid) >= wire) {
+        hi = mid;
+      } else {
+        lo = mid + 1;
+      }
+    }
+  }
+  return lo;
+}
+
+// 0x14A STEER_ANGLE -> 0x6A2-equivalent linear angle (majority over matching motor counts; tie -> smaller magnitude)
+static int honda_tva_linear_of(int wire) {
+  const int d_lo = honda_tva_search(wire, false);
+  const int d_hi = safety_max_int(honda_tva_search(wire, true), d_lo);
+  int best_t = 0;
+  int best_n = -1;
+  const int t_lo = honda_tva_theta_of(d_lo);
+  const int t_hi = honda_tva_theta_of(d_hi);
+  for (int t = t_lo; t <= t_hi; t++) {
+    const int s = safety_max_int(d_lo, -honda_tva_fdiv(-(t * 16384), 571));
+    const int e = safety_min_int(d_hi, -honda_tva_fdiv(-((t + 1) * 16384), 571) - 1);
+    const int n = e - s + 1;
+    const int at = (t < 0) ? -t : t;
+    const int ab = (best_t < 0) ? -best_t : best_t;
+    if ((n > best_n) || ((n == best_n) && (at < ab))) {
+      best_t = t;
+      best_n = n;
+    }
+  }
+  return best_t;
+}
+
+// A rack-linear sample (0x6A2, inverted 0x14A, or 0x18F carry): the first sample fills the whole window
+static void honda_angle_linear_sample_value(int lin) {
+  if (!safety.honda_angle_meas_seen) {
+    for (int i = 0; i < MAX_SAMPLE_VALS; i++) {
+      update_sample(&safety.angle_meas, lin);
+    }
+  } else {
+    update_sample(&safety.angle_meas, lin);
+  }
+  safety.honda_angle_meas_seen = true;
+  safety.honda_angle_meas_ts = safety_ts;
+}
+
+static void honda_angle_tva_sample(const CANPacket_t *msg) {
+  const int wire = to_signed(GET_BYTES_BE(msg, 0, 2), 16);
+  if (((msg->data[4] & 7U) == 7U) && (wire != 0x7FFF)) {
+    honda_angle_linear_sample_value(honda_tva_linear_of(wire));
+  }
+}
+
+static void honda_angle_linear_sample(const CANPacket_t *msg) {
+  honda_angle_linear_sample_value(to_signed(GET_BYTES_BE(msg, 0, 2), 16));
+}
+
+// RDX rack ratio map: |0x156| raw (0.1 deg) -> |linear| raw (0.1 deg), odd-symmetric (matches meps/carry_18f.py)
+static int honda_angle_carry_g(int raw156) {
+  static const int BP[42] = {0, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1100, 1200, 1300, 1400, 1500, 1600, 1700, 1800,
+                             1900, 2000, 2100, 2200, 2300, 2400, 2500, 2600, 2700, 2800, 2900, 3000, 3100, 3200, 3300, 3400, 3500,
+                             3600, 3700, 3800, 3900, 4080, 4100};
+  static const int LIN[42] = {0, 99, 196, 293, 392, 493, 596, 704, 816, 933, 1052, 1173, 1294, 1415, 1534, 1651, 1767, 1881, 1995,
+                              2109, 2223, 2339, 2456, 2574, 2693, 2814, 2936, 3059, 3181, 3302, 3423, 3543, 3661, 3778, 3894, 4008,
+                              4123, 4238, 4353, 4470, 4687, 4712};
+  const int a = (raw156 < 0) ? -raw156 : raw156;
+  int i = 1;
+  while ((i < 41) && (a > BP[i])) {
+    i++;
+  }
+  const int g = LIN[i - 1] + (((LIN[i] - LIN[i - 1]) * (a - BP[i - 1])) / (BP[i] - BP[i - 1]));
+  return (raw156 < 0) ? -g : g;
+}
+
+// The theta with low byte p nearest to G(0x156)
+static int honda_angle_carry_resolve(int p, int raw156) {
+  const int g = honda_angle_carry_g(raw156);
+  const int g_lo = ((g % 256) + 256) % 256;  // two's-complement low byte of g, in 0..255
+  return g + (((p - g_lo) + 384) % 256) - 128;
+}
+
+// Carry profile: one 0x18F (RX check: checksum, counter, and rate already verified)
+static void honda_angle_carry_sample(const CANPacket_t *msg) {
+  const bool marker = GET_BIT(msg, 55U);
+  const bool s156_fresh = safety.honda_angle_carry_s156_seen &&
+                          (safety_get_ts_elapsed(safety_ts, safety.honda_angle_carry_s156_ts) <= HONDA_ANGLE_CARRY_S156_AGE_US);
+  if (marker && s156_fresh) {
+    const uint32_t p = ((((uint32_t)msg->data[6] >> 6U) & 1U) << 7U) | (((uint32_t)msg->data[5] >> 4U) << 3U) |
+                       ((uint32_t)msg->data[4] & 7U);  // P7 byte6 b6, P6..3 byte5 b7..4, P2..0 byte4 b2..0
+    const int theta = honda_angle_carry_resolve((int)p, safety.honda_angle_carry_s156);
+    const int jump = theta - safety.honda_angle_carry_prev;
+    if (safety.honda_angle_carry_prev_ok && ((jump > HONDA_ANGLE_CARRY_JUMP_MAX) || (jump < -HONDA_ANGLE_CARRY_JUMP_MAX))) {
+      safety.honda_angle_carry_prev_ok = false;  // resolution slip: drop sample, re-resolve from 0x156 next frame
+    } else {
+      safety.honda_angle_carry_prev = theta;
+      safety.honda_angle_carry_prev_ok = true;
+      honda_angle_linear_sample_value(theta);
+    }
+  } else {
+    safety.honda_angle_carry_prev_ok = false;
+  }
+}
+
+// 0x18F STEER_STATUS on powertrain bus -> EPS hard-press latch (status == 4, NO_TORQUE_ALERT_2).
+// 0x18F is an RX check on the carry profile and arrives via optional_rx on all other angle profiles;
+// the checksum is verified here for both.
+static void honda_angle_eps_status(const CANPacket_t *msg) {
+  if ((msg->addr == 0x18FU) && ((GET_LEN(msg) == 7U) || (GET_LEN(msg) == 6U)) &&
+      (honda_compute_checksum(msg) == honda_get_checksum(msg))) {
+    const uint8_t status = (GET_LEN(msg) == 7U) ? ((msg->data[4] >> 4U) & 0xFU) : (msg->data[4] & 0xFU);
+    safety.honda_angle_eps_latch = (status == 4U);
+  }
+}
+
+static void honda_angle_rx(const CANPacket_t *msg, unsigned int pt_bus) {
+  if (safety_setup.honda_angle_mode && (msg->bus == pt_bus)) {
+    if (msg->addr == 0x158U) {
+      UPDATE_VEHICLE_SPEED((float)GET_BYTES_BE(msg, 0, 2) * 0.01f * KPH_TO_MS);  // XMISSION_SPEED, 0.01 kph
+    } else if (msg->addr == 0x156U) {
+      safety.honda_angle_carry_s156 = to_signed(GET_BYTES_BE(msg, 0, 2), 16);
+      safety.honda_angle_carry_s156_ts = safety_ts;
+      safety.honda_angle_carry_s156_seen = true;
+    } else if (msg->addr == 0x18FU) {
+      honda_angle_eps_status(msg);
+      honda_angle_carry_sample(msg);
+    } else if (msg->addr == 0x6A2U) {
+      honda_angle_linear_sample(msg);
+    } else if (msg->addr == 0x14AU) {
+      honda_angle_tva_sample(msg);
+    } else {
+      // not an angle-mode message
+    }
+  }
+}
+
+// Every angle source is an RX check; optional_rx only observes 0x18F STEER_STATUS (hard-press latch)
+// on angle cars where 0x18F is not an RX check, and never feeds a measured angle.
+static void honda_angle_optional_rx(const CANPacket_t *msg) {
+  if (safety_setup.honda_angle_mode && (msg->bus == honda_get_pt_bus())) {
+    honda_angle_eps_status(msg);
+  }
+}
+
+static bool honda_angle_tx_violation(const CANPacket_t *msg) {
+  static const AngleSteeringLimits RT_LIMITS = {
+    .frequency = 100U,
+  };
+  static const float V[9] = {0.0f, 5.0f, 8.0f, 10.0f, 12.0f, 15.0f, 20.0f, 25.0f, 30.0f};
+  static const float JUMP[9] = {40.0f, 40.0f, 31.0f, 25.0f, 19.0f, 10.0f, 10.0f, 10.0f, 10.0f};  // EPS jump threshold, 0.1 deg/frame
+  const int target = to_signed(GET_BYTES_BE(msg, 0, 2), 16);
+  const bool request = GET_BIT(msg, 23U);
+  const bool payload = GET_BIT(msg, 21U);
+  // byte 2 = 0x4C is DRIVE, the only steering frame (builds 0x15/0x16 never yield: the EPS owns the override law,
+  // so YIELD 0x0C is blocked); 0x0D with a zero target is STANDBY; any other byte 2 with bits 3:2 = 3 is blocked
+  const uint8_t b2 = msg->data[2];
+  const bool marker = (b2 & 0x0CU) == 0x0CU;
+  const bool steering = (b2 == 0x4CU);
+  const bool standby = (b2 == 0x0DU) && (target == 0);
+  bool violation = (msg->data[3] != 0U);
+
+  if (!safety.controls_allowed || !steering) {
+    violation = violation || (target != 0) || request || payload || (marker && !standby);
+    // not steering: restart the real-time rate window
+    safety.rt_angle_msgs = 0U;
+    safety.ts_angle_check_last = safety_ts;
+  } else {
+    // fudge speed down 1 m/s: both limits only widen as speed falls
+    const float speed = safety_max_float(vehicle_speed_ms(safety.vehicle_speed.min) - 1.0f, 1.0f);
+    const bool meas_fresh = safety.honda_angle_meas_seen &&
+      (safety_get_ts_elapsed(safety_ts, safety.honda_angle_meas_ts) <= HONDA_ANGLE_MEAS_TIMEOUT_US);
+    const float lim = honda_angle_accel_limit_vm(speed);
+    const int angle_max = HONDA_ANGLE_MAX_LINEAR;
+    // jerk limit: with lateral jerk = lateral accel = 3.6, angle rate is accel angle per second (100 Hz frames)
+    const float step = safety_min_float(lim / 100.0f, honda_angle_interp(V, JUMP, 9, speed));
+    const int step_can = (int)(step + 1.0f);
+    const int lim_can = (int)(lim + 1.0f);
+    // from wheel: within one step of the last 6 measured samples; otherwise of the last target
+    const int hi = safety.honda_angle_from_wheel ? safety_clamp_int(safety.angle_meas.max, -angle_max, angle_max) : safety.honda_angle_last;
+    const int lo = safety.honda_angle_from_wheel ? safety_clamp_int(safety.angle_meas.min, -angle_max, angle_max) : safety.honda_angle_last;
+    const bool rt_violation = rt_angle_rate_limit_check(RT_LIMITS);  // always evaluated: counts the frame
+    const bool meas_violation = !meas_fresh;
+    const bool latch_violation = safety.honda_angle_eps_latch;
+    const bool profile_violation = !honda_angle_vm_valid();
+    const bool step_violation = safety_max_limit_check(target, hi + step_can, lo - step_can);
+    const bool accel_violation = safety_max_limit_check(target, lim_can, -lim_can);
+    violation = violation || meas_violation || latch_violation || profile_violation || step_violation || accel_violation || rt_violation;
+  }
+  safety.honda_angle_last = target;
+  // not steering or a violation: the next target must be within one step of the wheel
+  safety.honda_angle_from_wheel = violation || !safety.controls_allowed || !steering;
+  return violation;
+}
+
 static void honda_rx_hook(const CANPacket_t *msg) {
   const bool pcm_cruise = ((safety_setup.honda_hw == HONDA_BOSCH) && !safety_setup.honda_bosch_long) || (safety_setup.honda_hw == HONDA_NIDEC);
   unsigned int pt_bus = honda_get_pt_bus();
@@ -87,6 +423,7 @@ static void honda_rx_hook(const CANPacket_t *msg) {
   } else {
     // speed not from this message
   }
+  honda_angle_rx(msg, pt_bus);
 
   // check ACC main state
   // 0x326 for all Bosch and some Nidec, 0x1A6 for some Nidec
@@ -260,13 +597,23 @@ static bool honda_tx_hook(const CANPacket_t *msg) {
   }
 
   // STEER: safety check
-  if ((msg->addr == 0xE4U) || (msg->addr == 0x194U)) {
+  if (safety_setup.honda_angle_mode && (msg->addr == 0xE4U)) {
+    if (honda_angle_tx_violation(msg)) {
+      tx = false;
+    }
+  } else if ((msg->addr == 0xE4U) || (msg->addr == 0x194U)) {
     if (!safety.controls_allowed) {
       bool steer_applied = (msg->data[0] | msg->data[1]) != 0U;
       if (steer_applied) {
         tx = false;
       }
     }
+    // torque config: never allow the modified-EPS protocol v3 angle marker (0xE4 byte 2 bits 3:2 = 3)
+    if ((msg->addr == 0xE4U) && ((msg->data[2] & 0x0CU) == 0x0CU)) {
+      tx = false;
+    }
+  } else {
+    // not a steering message
   }
 
   // Bosch supplemental control check
@@ -343,6 +690,7 @@ static safety_config honda_nidec_init(uint16_t param) {
   const bool rlx_steer_bridge = GET_FLAG(param, HONDA_PARAM_RLX_STEER_BRIDGE);
 
   if (rlx_steer_bridge) {
+    honda_angle_reset(false, 0U);
     // RLX uses the alternate SCM messages, plus the bridged LKAS_HUD on the powertrain bus
     static const RxCheck honda_nidec_rlx_bridge_rx_checks[] = {
       HONDA_COMMON_NO_SCM_FEEDBACK_RX_CHECKS(0)
@@ -352,21 +700,41 @@ static safety_config honda_nidec_init(uint16_t param) {
 
     SET_RX_CHECKS(honda_nidec_rlx_bridge_rx_checks, ret);
   } else if (enable_nidec_alt) {
+    honda_angle_reset(GET_FLAG(param, HONDA_PARAM_ANGLE), param);
     // For Nidecs with main on signal on an alternate msg (missing 0x326)
     static const RxCheck honda_nidec_alt_rx_checks[] = {
       HONDA_COMMON_NO_SCM_FEEDBACK_RX_CHECKS(0)
       {.msg = {{0x1FA, 2, 8, 50U, .max_counter = 3U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  // BRAKE_COMMAND
     };
+    static const RxCheck honda_nidec_alt_angle_rx_checks[] = {
+      HONDA_COMMON_NO_SCM_FEEDBACK_RX_CHECKS(0)
+      {.msg = {{0x1FA, 2, 8, 50U, .max_counter = 3U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  // BRAKE_COMMAND
+      HONDA_ANGLE_LINEAR_ADDR_CHECK(0)
+    };
 
-    SET_RX_CHECKS(honda_nidec_alt_rx_checks, ret);
+    if (safety_setup.honda_angle_mode) {
+      SET_RX_CHECKS(honda_nidec_alt_angle_rx_checks, ret);
+    } else {
+      SET_RX_CHECKS(honda_nidec_alt_rx_checks, ret);
+    }
   } else {
+    honda_angle_reset(GET_FLAG(param, HONDA_PARAM_ANGLE), param);
     // Nidec includes BRAKE_COMMAND
     static const RxCheck honda_nidec_common_rx_checks[] = {
       HONDA_COMMON_RX_CHECKS(0)
       {.msg = {{0x1FA, 2, 8, 50U, .max_counter = 3U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  // BRAKE_COMMAND
     };
+    static const RxCheck honda_nidec_common_angle_rx_checks[] = {
+      HONDA_COMMON_RX_CHECKS(0)
+      {.msg = {{0x1FA, 2, 8, 50U, .max_counter = 3U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  // BRAKE_COMMAND
+      HONDA_ANGLE_LINEAR_ADDR_CHECK(0)
+    };
 
-    SET_RX_CHECKS(honda_nidec_common_rx_checks, ret);
+    if (safety_setup.honda_angle_mode) {
+      SET_RX_CHECKS(honda_nidec_common_angle_rx_checks, ret);
+    } else {
+      SET_RX_CHECKS(honda_nidec_common_rx_checks, ret);
+    }
   }
 
   if (rlx_steer_bridge) {
@@ -486,6 +854,39 @@ static safety_config honda_bosch_init(uint16_t param) {
     HONDA_ALT_BRAKE_ADDR_CHECK(1)
   };
 
+  static const RxCheck honda_bosch_pt1_angle_rx_checks[] = {
+    HONDA_COMMON_RX_CHECKS(1)
+    HONDA_ANGLE_LINEAR_ADDR_CHECK(1)
+  };
+
+  static const RxCheck honda_bosch_pt1_alt_brake_angle_rx_checks[] = {
+    HONDA_COMMON_RX_CHECKS(1)
+    HONDA_ALT_BRAKE_ADDR_CHECK(1)
+    HONDA_ANGLE_LINEAR_ADDR_CHECK(1)
+  };
+
+  static const RxCheck honda_bosch_pt1_tva_rx_checks[] = {
+    HONDA_COMMON_RX_CHECKS(1)
+    HONDA_ANGLE_TVA_ADDR_CHECK(1)
+  };
+
+  static const RxCheck honda_bosch_pt1_alt_brake_tva_rx_checks[] = {
+    HONDA_COMMON_RX_CHECKS(1)
+    HONDA_ALT_BRAKE_ADDR_CHECK(1)
+    HONDA_ANGLE_TVA_ADDR_CHECK(1)
+  };
+
+  static const RxCheck honda_bosch_pt1_carry_rx_checks[] = {
+    HONDA_COMMON_RX_CHECKS(1)
+    HONDA_ANGLE_CARRY_ADDR_CHECKS(1)
+  };
+
+  static const RxCheck honda_bosch_pt1_alt_brake_carry_rx_checks[] = {
+    HONDA_COMMON_RX_CHECKS(1)
+    HONDA_ALT_BRAKE_ADDR_CHECK(1)
+    HONDA_ANGLE_CARRY_ADDR_CHECKS(1)
+  };
+
   safety_setup.honda_hw = HONDA_BOSCH;
   safety.honda_op_buttons_fresh = 0;
   safety_setup.honda_bosch_radarless = GET_FLAG(param, HONDA_PARAM_RADARLESS);
@@ -507,19 +908,42 @@ static safety_config honda_bosch_init(uint16_t param) {
 
   safety_config ret;
   if (safety_setup.honda_no_engine_data_msg && safety_setup.honda_bosch_radarless) {
+    honda_angle_reset(false, 0U);
     SET_RX_CHECKS(honda_bosch_radarless_no_engine_data_rx_checks, ret);
   } else if (safety_setup.honda_bosch_radarless || safety_setup.honda_bosch_canfd) {
+    honda_angle_reset(false, 0U);
     if (safety_setup.honda_alt_brake_msg) {
       SET_RX_CHECKS(honda_bosch_pt0_alt_brake_rx_checks, ret);
     } else {
       SET_RX_CHECKS(honda_bosch_pt0_rx_checks, ret);
     }
   } else {
-   if (safety_setup.honda_alt_brake_msg) {
-     SET_RX_CHECKS(honda_bosch_pt1_alt_brake_rx_checks, ret);
-   } else {
-     SET_RX_CHECKS(honda_bosch_pt1_rx_checks, ret);
-   }
+    honda_angle_reset(GET_FLAG(param, HONDA_PARAM_ANGLE), param);
+    if (safety_setup.honda_angle_mode) {
+      if (safety_setup.honda_angle_profile == HONDA_ANGLE_PROFILE_TVA) {
+        if (safety_setup.honda_alt_brake_msg) {
+          SET_RX_CHECKS(honda_bosch_pt1_alt_brake_tva_rx_checks, ret);
+        } else {
+          SET_RX_CHECKS(honda_bosch_pt1_tva_rx_checks, ret);
+        }
+      } else if (safety_setup.honda_angle_profile == HONDA_ANGLE_PROFILE_CARRY) {
+        if (safety_setup.honda_alt_brake_msg) {
+          SET_RX_CHECKS(honda_bosch_pt1_alt_brake_carry_rx_checks, ret);
+        } else {
+          SET_RX_CHECKS(honda_bosch_pt1_carry_rx_checks, ret);
+        }
+      } else {
+        if (safety_setup.honda_alt_brake_msg) {
+          SET_RX_CHECKS(honda_bosch_pt1_alt_brake_angle_rx_checks, ret);
+        } else {
+          SET_RX_CHECKS(honda_bosch_pt1_angle_rx_checks, ret);
+        }
+      }
+    } else if (safety_setup.honda_alt_brake_msg) {
+      SET_RX_CHECKS(honda_bosch_pt1_alt_brake_rx_checks, ret);
+    } else {
+      SET_RX_CHECKS(honda_bosch_pt1_rx_checks, ret);
+    }
   }
 
   if (safety_setup.honda_bosch_radarless) {
@@ -559,6 +983,7 @@ static bool honda_nidec_fwd_hook(int bus_num, int addr) {
 static const safety_hooks honda_nidec_hooks = {
   .init = honda_nidec_init,
   .rx = honda_rx_hook,
+  .optional_rx = honda_angle_optional_rx,
   .tx = honda_tx_hook,
   .fwd = honda_nidec_fwd_hook,
   .get_counter = honda_get_counter,
@@ -592,6 +1017,7 @@ static bool honda_bosch_fwd_hook(int bus_num, int addr) {
 static const safety_hooks honda_bosch_hooks = {
   .init = honda_bosch_init,
   .rx = honda_rx_hook,
+  .optional_rx = honda_angle_optional_rx,
   .tx = honda_tx_hook,
   .fwd = honda_bosch_fwd_hook,
   .get_counter = honda_get_counter,

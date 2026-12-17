@@ -232,6 +232,7 @@ typedef bool (*fwd_hook)(int bus_num, int addr);      // returns true if the mes
 typedef struct {
   safety_hook_init init;
   rx_hook rx;
+  rx_hook optional_rx;
   tx_hook tx;
   fwd_hook fwd;
   get_checksum_t get_checksum;
@@ -331,6 +332,16 @@ typedef struct {
   uint8_t honda_abs_prev_rr;
   uint8_t honda_abs_prev_counter;
   int honda_op_buttons_fresh;
+  int honda_angle_last;
+  bool honda_angle_from_wheel;
+  bool honda_angle_meas_seen;
+  uint32_t honda_angle_meas_ts;
+  bool honda_angle_carry_s156_seen;
+  int honda_angle_carry_s156;
+  uint32_t honda_angle_carry_s156_ts;
+  bool honda_angle_carry_prev_ok;
+  int honda_angle_carry_prev;
+  bool honda_angle_eps_latch;
 
   uint8_t hyundai_last_button_interaction;  // button messages since the user pressed an enable button
 
@@ -369,6 +380,8 @@ typedef struct {
   HondaHw honda_hw;
   bool honda_nidec_hybrid;
   bool honda_no_engine_data_msg;
+  bool honda_angle_mode;
+  uint16_t honda_angle_profile;
 
   bool hyundai_ev_gas_signal;
   bool hyundai_hybrid_gas_signal;
